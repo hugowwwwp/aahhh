@@ -92,6 +92,25 @@
     #date-text { color: var(--text); font-weight: 500; }
     #time-text { color: var(--accent2); font-weight: 500; font-variant-numeric: tabular-nums; }
 
+    /* SYNC STATUS */
+    .sync-bar {
+      width: 100%;
+      max-width: 580px;
+      margin-bottom: 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .sync-dot {
+      width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0;
+      transition: background 0.3s;
+    }
+    .sync-dot.ok  { background: var(--ok);    box-shadow: 0 0 6px var(--ok); }
+    .sync-dot.err { background: var(--danger); box-shadow: 0 0 6px var(--danger); }
+    .sync-dot.loading { background: var(--warn); animation: pulse 1s infinite; }
+
     /* FORM */
     .form-block {
       width: 100%;
@@ -149,6 +168,7 @@
     }
     button.add-btn:hover { transform: scale(1.05); box-shadow: 0 0 16px rgba(232,255,90,0.35); }
     button.add-btn:active { transform: scale(0.97); }
+    button.add-btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
 
     /* STATS */
     .stats {
@@ -329,12 +349,18 @@
   </div>
 </header>
 
+<!-- SYNC STATUS -->
+<div class="sync-bar">
+  <div class="sync-dot loading" id="sync-dot"></div>
+  <span id="sync-label">Connexion à Firebase…</span>
+</div>
+
 <div class="form-block">
   <input type="text" id="task-input" placeholder="Nom de la tâche ou de l'événement…" autocomplete="off" />
   <div class="form-bottom">
     <span class="date-label">📅 Date limite (optionnelle) :</span>
     <input type="date" id="task-date" />
-    <button class="add-btn" onclick="addTask()">＋ Ajouter</button>
+    <button class="add-btn" id="add-btn" onclick="addTask()" disabled>＋ Ajouter</button>
   </div>
 </div>
 
@@ -358,9 +384,40 @@
 <div class="section-title">📋 Toutes les tâches</div>
 <div class="todo-list" id="todo-list"></div>
 
-<script>
-  const JOURS = ['Dimanche','Lundi','Mardi','Mercredi','Jeudi','Vendredi','Samedi'];
-  const MOIS  = ['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'];
+<!-- Firebase SDK -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+  import {
+    getFirestore, collection, onSnapshot,
+    addDoc, updateDoc, deleteDoc, doc, serverTimestamp, query, orderBy
+  } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+  // ── Config Firebase ──────────────────────────────────────────
+  const firebaseConfig = {
+    apiKey: "AIzaSyAj4QN5N7T7NSWlUyDWqbiY_8tFqOWB9jc",
+    authDomain: "testtodo-45f55.firebaseapp.com",
+    projectId: "testtodo-45f55",
+    storageBucket: "testtodo-45f55.firebasestorage.app",
+    messagingSenderId: "466949214773",
+    appId: "1:466949214773:web:853e58026466643f4c577c"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db  = getFirestore(app);
+  const col = collection(db, "tasks");
+
+  // ── Sync UI ──────────────────────────────────────────────────
+  const syncDot   = document.getElementById('sync-dot');
+  const syncLabel = document.getElementById('sync-label');
+  const addBtn    = document.getElementById('add-btn');
+
+  function setSyncOk()  { syncDot.className='sync-dot ok';  syncLabel.textContent='Synchronisé ✓'; addBtn.disabled=false; }
+  function setSyncErr() { syncDot.className='sync-dot err'; syncLabel.textContent='Erreur de connexion'; }
+  function setSyncLoad(){ syncDot.className='sync-dot loading'; syncLabel.textContent='Synchronisation…'; }
+
+  // ── Helpers date ─────────────────────────────────────────────
+  const JOURS  = ['Dimanche','Lundi','Mardi','Mercredi','Jeudi','Vendredi','Samedi'];
+  const MOIS   = ['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'];
   const MOIS_C = ['Jan','Fév','Mar','Avr','Mai','Jun','Jul','Aoû','Sep','Oct','Nov','Déc'];
 
   function updateClock() {
@@ -371,14 +428,9 @@
   }
   updateClock(); setInterval(updateClock, 1000);
 
-  let tasks = JSON.parse(localStorage.getItem('tasks_v2') || '[]');
-  let sortMode = 'default';
-
-  function save() { localStorage.setItem('tasks_v2', JSON.stringify(tasks)); }
-
-  function today() { const d=new Date(); return new Date(d.getFullYear(),d.getMonth(),d.getDate()); }
+  function today()      { const d=new Date(); return new Date(d.getFullYear(),d.getMonth(),d.getDate()); }
   function parseDate(s) { if(!s)return null; const[y,m,d]=s.split('-').map(Number); return new Date(y,m-1,d); }
-  function diffDays(s) { if(!s)return null; return Math.round((parseDate(s)-today())/86400000); }
+  function diffDays(s)  { if(!s)return null; return Math.round((parseDate(s)-today())/86400000); }
 
   function urgencyClass(date,done) {
     if(!date||done) return '';
@@ -388,7 +440,6 @@
     if(d<=7) return 'upcoming-task';
     return '';
   }
-
   function badgeClass(date,done) {
     if(done) return 'done-d';
     if(!date) return 'normal';
@@ -398,9 +449,7 @@
     if(d<=3) return 'soon';
     return 'normal';
   }
-
-  function fmtDate(s) { const d=parseDate(s); return `${d.getDate()} ${MOIS_C[d.getMonth()]} ${d.getFullYear()}`; }
-
+  function fmtDate(s)  { const d=parseDate(s); return `${d.getDate()} ${MOIS_C[d.getMonth()]} ${d.getFullYear()}`; }
   function countdown(s,done) {
     if(!s||done) return '';
     const d=diffDays(s);
@@ -409,16 +458,70 @@
     if(d===1) return `⏰ Demain`;
     return `dans ${d} j`;
   }
+  function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
-  function setSort(mode) {
+  // ── State ────────────────────────────────────────────────────
+  let tasks    = [];   // [{ id, text, date, done, createdAt }]
+  let sortMode = 'default';
+
+  // ── Realtime listener ────────────────────────────────────────
+  const q = query(col, orderBy('createdAt', 'desc'));
+  onSnapshot(q,
+    snapshot => {
+      tasks = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      setSyncOk();
+      render();
+    },
+    err => {
+      console.error(err);
+      setSyncErr();
+    }
+  );
+
+  // ── CRUD ─────────────────────────────────────────────────────
+  window.addTask = async function() {
+    const inp  = document.getElementById('task-input');
+    const dt   = document.getElementById('task-date');
+    const text = inp.value.trim();
+    if(!text){ inp.focus(); return; }
+    setSyncLoad();
+    try {
+      await addDoc(col, { text, date: dt.value||null, done: false, createdAt: serverTimestamp() });
+      inp.value=''; dt.value=''; inp.focus();
+    } catch(e){ console.error(e); setSyncErr(); }
+  };
+
+  window.toggle = async function(id) {
+    const t = tasks.find(t=>t.id===id);
+    if(!t) return;
+    setSyncLoad();
+    try { await updateDoc(doc(db,'tasks',id), { done: !t.done }); }
+    catch(e){ console.error(e); setSyncErr(); }
+  };
+
+  window.remove = async function(id) {
+    setSyncLoad();
+    try { await deleteDoc(doc(db,'tasks',id)); }
+    catch(e){ console.error(e); setSyncErr(); }
+  };
+
+  window.clearDone = async function() {
+    const done = tasks.filter(t=>t.done);
+    setSyncLoad();
+    try { await Promise.all(done.map(t=>deleteDoc(doc(db,'tasks',t.id)))); }
+    catch(e){ console.error(e); setSyncErr(); }
+  };
+
+  // ── Sort ─────────────────────────────────────────────────────
+  window.setSort = function(mode) {
     sortMode=mode;
     document.querySelectorAll('.sort-btn').forEach(b=>b.classList.remove('active'));
     document.getElementById('sort-'+mode).classList.add('active');
     render();
-  }
+  };
 
   function getSorted() {
-    const c=tasks.map((t,i)=>({...t,_i:i}));
+    const c = [...tasks];
     if(sortMode==='date') return c.sort((a,b)=>{
       if(!a.date&&!b.date)return 0; if(!a.date)return 1; if(!b.date)return -1;
       return a.date.localeCompare(b.date);
@@ -427,28 +530,29 @@
       const sc=t=>{ if(t.done)return 9999; if(!t.date)return 1000; return diffDays(t.date); };
       return c.sort((a,b)=>sc(a)-sc(b));
     }
-    return c;
+    return c; // default = order by createdAt desc (already sorted by Firestore)
   }
 
+  // ── Render ───────────────────────────────────────────────────
   function render() {
-    // Stats
-    const total=tasks.length, done=tasks.filter(t=>t.done).length;
-    const overdue=tasks.filter(t=>!t.done&&t.date&&diffDays(t.date)<0).length;
-    document.getElementById('stat-total').textContent=total;
-    document.getElementById('stat-done').textContent=done;
-    document.getElementById('stat-left').textContent=total-done;
-    document.getElementById('stat-overdue').textContent=overdue;
+    const total   = tasks.length;
+    const done    = tasks.filter(t=>t.done).length;
+    const overdue = tasks.filter(t=>!t.done&&t.date&&diffDays(t.date)<0).length;
+    document.getElementById('stat-total').textContent   = total;
+    document.getElementById('stat-done').textContent    = done;
+    document.getElementById('stat-left').textContent    = total-done;
+    document.getElementById('stat-overdue').textContent = overdue;
 
     // Upcoming
-    const upTitle=document.getElementById('upcoming-title');
-    const upList=document.getElementById('upcoming-list');
-    const wd=tasks.filter(t=>!t.done&&t.date).sort((a,b)=>a.date.localeCompare(b.date)).slice(0,5);
+    const upTitle = document.getElementById('upcoming-title');
+    const upList  = document.getElementById('upcoming-list');
+    const wd = tasks.filter(t=>!t.done&&t.date).sort((a,b)=>a.date.localeCompare(b.date)).slice(0,5);
     if(wd.length===0){ upTitle.style.display='none'; upList.innerHTML=''; }
     else {
       upTitle.style.display='flex';
-      upList.innerHTML=wd.map(t=>{
-        const d=diffDays(t.date);
-        const cls=d<0?'ov':d===0?'td':d<=3?'sn':'';
+      upList.innerHTML = wd.map(t=>{
+        const d   = diffDays(t.date);
+        const cls = d<0?'ov':d===0?'td':d<=3?'sn':'';
         return `<div class="upcoming-item ${cls}">
           <span class="up-date">${fmtDate(t.date)}</span>
           <span class="up-text">${esc(t.text)}</span>
@@ -457,51 +561,34 @@
       }).join('');
     }
 
-    // List
-    const list=document.getElementById('todo-list');
-    const sorted=getSorted();
+    // Task list
+    const list   = document.getElementById('todo-list');
+    const sorted = getSorted();
     if(sorted.length===0){
       list.innerHTML=`<div class="empty-state"><div class="icon">🗒️</div>Aucune tâche pour l'instant.<br>Ajoutez-en une ci-dessus !</div>`;
       return;
     }
     list.innerHTML='';
     sorted.forEach(t=>{
-      const i=t._i;
-      const urg=urgencyClass(t.date,t.done);
-      const bc=badgeClass(t.date,t.done);
-      const cd=countdown(t.date,t.done);
-      const badge=t.date?`<span class="date-badge ${bc}">📅 ${fmtDate(t.date)}</span>`:'';
-      const cdBadge=cd?`<span class="countdown">${cd}</span>`:'';
-      const div=document.createElement('div');
+      const urg    = urgencyClass(t.date,t.done);
+      const bc     = badgeClass(t.date,t.done);
+      const cd     = countdown(t.date,t.done);
+      const badge  = t.date?`<span class="date-badge ${bc}">📅 ${fmtDate(t.date)}</span>`:'';
+      const cdBadge= cd?`<span class="countdown">${cd}</span>`:'';
+      const div    = document.createElement('div');
       div.className=`todo-item ${urg} ${t.done?'done':''}`.trim();
       div.innerHTML=`
-        <button class="check-btn" onclick="toggle(${i})">✔</button>
+        <button class="check-btn" onclick="toggle('${t.id}')">✔</button>
         <div class="todo-body">
           <span class="todo-text">${esc(t.text)}</span>
           <div class="todo-meta">${badge}${cdBadge}</div>
         </div>
-        <button class="del-btn" onclick="remove(${i})">✕</button>`;
+        <button class="del-btn" onclick="remove('${t.id}')">✕</button>`;
       list.appendChild(div);
     });
   }
 
-  function addTask() {
-    const inp=document.getElementById('task-input');
-    const dt=document.getElementById('task-date');
-    const text=inp.value.trim();
-    if(!text){inp.focus();return;}
-    tasks.unshift({text,date:dt.value||null,done:false});
-    save();render();
-    inp.value=''; dt.value=''; inp.focus();
-  }
-
-  function toggle(i){tasks[i].done=!tasks[i].done;save();render();}
-  function remove(i){tasks.splice(i,1);save();render();}
-  function clearDone(){tasks=tasks.filter(t=>!t.done);save();render();}
-  function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
-
-  document.getElementById('task-input').addEventListener('keydown',e=>{if(e.key==='Enter')addTask();});
-  render();
+  document.getElementById('task-input').addEventListener('keydown', e=>{ if(e.key==='Enter') addTask(); });
 </script>
 </body>
 </html>
